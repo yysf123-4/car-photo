@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>二手车换场景工作室</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+    background: #f5f6f8;
+    color: #222;
+    padding: 24px;
+  }
+  .container { max-width: 1100px; margin: 0 auto; }
+  h1 { font-size: 24px; margin-bottom: 6px; }
+  .subtitle { color: #888; font-size: 13px; margin-bottom: 20px; }
+
+  .notice {
+    background: #fff8e1;
+    border-left: 4px solid #f5a623;
+    padding: 12px 16px;
+    border-radius: 4px;
+    font-size: 13px;
+    line-height: 1.7;
+    margin-bottom: 20px;
+    color: #5a4a00;
+  }
+  .notice b { color: #d97706; }
+  .notice ul { margin-left: 18px; margin-top: 4px; }
+
+  .card {
+    background: #fff;
+    border-radius: 8px;
+    padding: 20px;
+    margin-bottom: 16px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+  }
+  .card h2 { font-size: 15px; margin-bottom: 12px; color: #333; }
+
+  .upload-area {
+    border: 2px dashed #cbd5e1;
+    border-radius: 6px;
+    padding: 40px 20px;
+    text-align: center;
+    cursor: pointer;
+    transition: all 0.2s;
+  }
+  .upload-area:hover { border-color: #3b82f6; background: #f0f7ff; }
+  .upload-area.has-file { border-style: solid; padding: 12px; }
+  .upload-area img { max-width: 100%; max-height: 300px; border-radius: 4px; }
+  .upload-area p { color: #888; font-size: 14px; margin-top: 8px; }
+
+  .scenes {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    gap: 10px;
+  }
+  .scene {
+    border: 2px solid #e5e7eb;
+    border-radius: 6px;
+    padding: 14px 8px;
+    text-align: center;
+    cursor: pointer;
+    font-size: 14px;
+    transition: all 0.15s;
+    user-select: none;
+  }
+  .scene:hover { border-color: #93c5fd; }
+  .scene.active { border-color: #3b82f6; background: #eff6ff; color: #1e40af; font-weight: bold; }
+
+  .actions { text-align: center; margin-top: 8px; }
+  .btn {
+    background: #3b82f6;
+    color: #fff;
+    border: none;
+    padding: 12px 36px;
+    font-size: 15px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .btn:hover:not(:disabled) { background: #2563eb; }
+  .btn:disabled { background: #94a3b8; cursor: not-allowed; }
+
+  /* 进度区域 */
+  .progress-card { display: none; }
+  .progress-card.show { display: block; }
+  .progress-inner {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 0;
+  }
+  .spinner {
+    width: 28px; height: 28px;
+    border: 3px solid #e5e7eb;
+    border-top-color: #3b82f6;
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+    flex-shrink: 0;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .progress-text { font-size: 14px; color: #555; }
+  .progress-time { font-size: 12px; color: #999; margin-left: auto; }
+  .progress-bar-wrap {
+    height: 4px; background: #e5e7eb; border-radius: 2px; margin-top: 12px; overflow: hidden;
+  }
+  .progress-bar-fill {
+    height: 100%; background: linear-gradient(90deg, #3b82f6, #60a5fa);
+    border-radius: 2px;
+    animation: barPulse 2s ease-in-out infinite;
+    width: 60%;
+  }
+  @keyframes barPulse {
+    0%, 100% { opacity: 0.6; }
+    50% { opacity: 1; }
+  }
+
+  /* 结果区域 */
+  .result-card { display: none; }
+  .result-card.show { display: block; }
+  .result-card img { max-width: 100%; border-radius: 6px; display: block; margin: 0 auto; }
+  .result-actions { margin-top: 12px; text-align: center; }
+  .btn-secondary {
+    background: #fff;
+    color: #3b82f6;
+    border: 1px solid #3b82f6;
+    padding: 10px 24px;
+    font-size: 14px;
+    border-radius: 6px;
+    cursor: pointer;
+    margin: 0 4px;
+    text-decoration: none;
+    display: inline-block;
+  }
+  .btn-secondary:hover { background: #eff6ff; }
+
+  .error-box {
+    background: #fee2e2;
+    color: #991b1b;
+    padding: 12px;
+    border-radius: 6px;
+    margin-top: 12px;
+    font-size: 14px;
+    display: none;
+  }
+  .error-box.show { display: block; }
+
+  #fileInput { display: none; }
+</style>
+</head>
+<body>
+
+<div class="container">
+  <h1>二手车换场景工作室</h1>
+  <div class="subtitle">随手拍 → 一键换场景，朋友圈直接发</div>
+
+  <div class="notice">
+    <b>合规使用提示（务必阅读）：</b>
+    <ul>
+      <li>本工具<b>仅更换背景与打光</b>，车辆本体（车漆、轮毂、划痕、内饰等所有细节）保持原样，确保实车信息不失真。</li>
+      <li>生成图会自动加上 <b>"实车实拍，背景为展示效果"</b> 水印，避免客户误解。</li>
+      <li>AI 偶尔可能让车漆颜色出现轻微偏差，发布前请<b>人工核对一遍</b>，颜色不对的重新生成。</li>
+      <li>车窗反射、车牌等细节如果客户敏感，建议补充一张原图同时发出。</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>① 上传车辆原图</h2>
+    <div class="upload-area" id="uploadArea">
+      <div id="uploadPlaceholder">
+        <div style="font-size: 40px;">📷</div>
+        <p>点击或拖拽图片到此处（JPG / PNG，最大 15MB）</p>
+      </div>
+      <img id="previewImg" style="display:none">
+    </div>
+    <input type="file" id="fileInput" accept="image/*">
+  </div>
+
+  <div class="card">
+    <h2>② 选择目标场景</h2>
+    <div class="scenes" id="scenes"></div>
+  </div>
+
+  <div class="actions">
+    <button class="btn" id="generateBtn" disabled>开始生成</button>
+  </div>
+
+  <!-- 进度卡片 -->
+  <div class="card progress-card" id="progressCard">
+    <h2>③ 生成进度</h2>
+    <div class="progress-inner">
+      <div class="spinner"></div>
+      <span class="progress-text" id="progressText">准备中...</span>
+      <span class="progress-time" id="progressTime"></span>
+    </div>
+    <div class="progress-bar-wrap"><div class="progress-bar-fill"></div></div>
+  </div>
+
+  <!-- 结果卡片 -->
+  <div class="card result-card" id="resultCard">
+    <h2>④ 生成结果</h2>
+    <div id="resultContent"></div>
+  </div>
+
+  <div class="error-box" id="errorBox"></div>
+</div>
+
+<script>
+let selectedFile = null;
+let selectedScene = null;
+let pollTimer = null;
+let taskStartTime = null;
+
+const uploadArea = document.getElementById("uploadArea");
+const fileInput = document.getElementById("fileInput");
+const previewImg = document.getElementById("previewImg");
+const uploadPlaceholder = document.getElementById("uploadPlaceholder");
+const scenesEl = document.getElementById("scenes");
+const generateBtn = document.getElementById("generateBtn");
+const progressCard = document.getElementById("progressCard");
+const progressText = document.getElementById("progressText");
+const progressTime = document.getElementById("progressTime");
+const resultCard = document.getElementById("resultCard");
+const resultContent = document.getElementById("resultContent");
+const errorBox = document.getElementById("errorBox");
+
+// 加载场景列表
+fetch("/api/scenes")
+  .then(r => r.json())
+  .then(scenes => {
+    scenesEl.innerHTML = scenes
+      .map(s => `<div class="scene" data-id="${s.id}">${s.name}</div>`)
+      .join("");
+    scenesEl.querySelectorAll(".scene").forEach(el => {
+      el.addEventListener("click", () => {
+        scenesEl.querySelectorAll(".scene").forEach(e => e.classList.remove("active"));
+        el.classList.add("active");
+        selectedScene = el.dataset.id;
+        updateBtn();
+      });
+    });
+  });
+
+// 上传图片
+uploadArea.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", e => handleFile(e.target.files[0]));
+uploadArea.addEventListener("dragover", e => { e.preventDefault(); });
+uploadArea.addEventListener("drop", e => {
+  e.preventDefault();
+  if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+});
+
+function handleFile(file) {
+  if (!file) return;
+  if (!file.type.startsWith("image/")) { showError("请上传图片文件"); return; }
+  selectedFile = file;
+  const reader = new FileReader();
+  reader.onload = e => {
+    previewImg.src = e.target.result;
+    previewImg.style.display = "block";
+    uploadPlaceholder.style.display = "none";
+    uploadArea.classList.add("has-file");
+  };
+  reader.readAsDataURL(file);
+  updateBtn();
+}
+
+function updateBtn() {
+  generateBtn.disabled = !(selectedFile && selectedScene);
+}
+
+function showError(msg) {
+  errorBox.textContent = "错误：" + msg;
+  errorBox.classList.add("show");
+}
+
+function clearError() {
+  errorBox.classList.remove("show");
+}
+
+function stopPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+// 轮询任务状态
+function startPolling(taskId) {
+  stopPolling();
+  taskStartTime = Date.now();
+
+  pollTimer = setInterval(async () => {
+    try {
+      const resp = await fetch(`/api/status/${taskId}`);
+      if (!resp.ok) {
+        if (resp.status === 404) {
+          stopPolling();
+          showError("任务已过期或服务器已重启，请重新上传");
+          resetUI();
+          return;
+        }
+        return; // 其他错误静默重试
+      }
+
+      const task = await resp.json();
+      progressText.textContent = task.progress || "处理中...";
+
+      const elapsed = Math.floor((Date.now() - taskStartTime) / 1000);
+      const mm = Math.floor(elapsed / 60);
+      const ss = elapsed % 60;
+      progressTime.textContent = `${mm}:${String(ss).padStart(2, "0")}`;
+
+      if (task.status === "completed") {
+        stopPolling();
+        showResult(task.url);
+        resetUI();
+      } else if (task.status === "failed") {
+        stopPolling();
+        const rid = task.requestId ? ` (request_id: ${task.requestId.substring(0, 8)}...)` : "";
+        showError((task.error || "未知错误") + rid);
+        resetUI();
+      }
+    } catch (e) {
+      // 网络抖动，静默等下一轮
+    }
+  }, 2000);
+}
+
+function showResult(url) {
+  resultContent.innerHTML = `
+    <img src="${url}" alt="生成结果">
+    <div class="result-actions">
+      <a class="btn-secondary" href="${url}" download>下载图片</a>
+      <button class="btn-secondary" onclick="location.reload()">再做一张</button>
+    </div>`;
+  resultCard.classList.add("show");
+  window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+}
+
+function resetUI() {
+  progressCard.classList.remove("show");
+  generateBtn.disabled = false;
+  generateBtn.textContent = "开始生成";
+}
+
+// 开始生成
+generateBtn.addEventListener("click", async () => {
+  clearError();
+  resultCard.classList.remove("show");
+  progressCard.classList.add("show");
+  progressText.textContent = "正在上传图片...";
+  progressTime.textContent = "0:00";
+  generateBtn.disabled = true;
+  generateBtn.textContent = "生成中...";
+
+  const formData = new FormData();
+  formData.append("photo", selectedFile);
+  formData.append("sceneId", selectedScene);
+
+  try {
+    const resp = await fetch("/api/generate", { method: "POST", body: formData });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "提交失败");
+
+    // 启动轮询
+    startPolling(data.taskId);
+  } catch (err) {
+    progressCard.classList.remove("show");
+    generateBtn.disabled = false;
+    generateBtn.textContent = "开始生成";
+    showError(err.message || "提交失败，请重试");
+  }
+});
+</script>
+
+</body>
+</html>
