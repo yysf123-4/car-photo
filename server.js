@@ -1,6 +1,5 @@
 import express from "express";
 import multer from "multer";
-import { fal } from "@fal-ai/client";
 import sharp from "sharp";
 import fs from "fs";
 import path from "path";
@@ -13,16 +12,21 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-if (!process.env.FAL_KEY) {
-  console.error("[启动失败] 缺少 FAL_KEY 环境变量");
-  process.exit(1);
-}
-fal.config({ credentials: process.env.FAL_KEY });
+// ============================================================
+// 配置
+// ============================================================
+const COMFY_URL = process.env.COMFY_URL || "http://127.0.0.1:8188";
+const COMFY_BASE = process.env.COMFY_BASE ||
+  "C:\\Users\\86156\\ComfyUI\\ComfyUI_windows_portable\\ComfyUI";
+const COMFY_INPUT = path.join(COMFY_BASE, "input");
+const COMFY_OUTPUT = path.join(COMFY_BASE, "output");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// ============================================================
 // 上传配置
+// ============================================================
 const upload = multer({
   dest: path.join(__dirname, "uploads"),
   limits: { fileSize: 15 * 1024 * 1024 },
@@ -74,11 +78,14 @@ const SCENE_PRESETS = {
   },
 };
 
+const NEGATIVE_PROMPT =
+  "different car, modified car, changed paint color, distorted wheels, fake logo, low quality, blurry, deformed, watermark, text";
+
 // ============================================================
-// 内存任务表 (服务重启会丢失，但 _pending_*.json 可做恢复)
+// 内存任务表
 // ============================================================
 const tasks = new Map();
-const TASK_TTL = 30 * 60 * 1000; // 30 分钟自动清理
+const TASK_TTL = 30 * 60 * 1000;
 
 function createTask() {
   const taskId = crypto.randomUUID();
@@ -89,12 +96,11 @@ function createTask() {
     url: null,
     error: null,
     createdAt: Date.now(),
-    requestId: null,
+    promptId: null,
   });
   return taskId;
 }
 
-// 定期清理过期任务
 setInterval(() => {
   const cutoff = Date.now() - TASK_TTL;
   for (const [id, task] of tasks) {
@@ -137,6 +143,150 @@ async function addWatermark(imageBuffer) {
 }
 
 // ============================================================
+// ComfyUI 接口
+// ============================================================
+async function comfyHealthCheck() {
+  try {
+    const resp = await fetch(`${COMFY_URL}/system_stats`, { signal: AbortSignal.timeout(3000) });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function comfyUploadImage(buffer, filename) {
+  const dest = path.join(COMFY_INPUT, filename);
+  await fs.promises.writeFile(dest, buffer);
+  console.log(`[ComfyUI] 图片已复制到 input: ${filename}`);
+  return filename;
+}
+
+function buildWorkflow(imageFilename, prompt, negativePrompt) {
+  return {
+    "1": {
+      inputs: { image: imageFilename },
+      class_type: "LoadImage",
+      _meta: { title: "加载车图" },
+    },
+    "2": {
+      inputs: {},
+      class_type: "BRIA_RMBG_ModelLoader_Zho",
+      _meta: { title: "加载 RMBG 模型" },
+    },
+    "2b": {
+      inputs: {
+        rmbgmodel: ["2", 0],
+        image: ["1", 0],
+      },
+      class_type: "BRIA_RMBG_Zho",
+      _meta: { title: "移除背景" },
+    },
+    "3": {
+      inputs: { ckpt_name: "v1-5-pruned-emaonly.safetensors" },
+      class_type: "CheckpointLoaderSimple",
+      _meta: { title: "加载 SD1.5" },
+    },
+    "4": {
+      inputs: {
+        model: ["3", 0],
+        model_path: "IC-Light\\iclight_sd15_fc.safetensors",
+      },
+      class_type: "LoadAndApplyICLightUnet",
+      _meta: { title: "加载 IC-Light" },
+    },
+    "5": {
+      inputs: {
+        text: prompt,
+        clip: ["3", 1],
+      },
+      class_type: "CLIPTextEncode",
+      _meta: { title: "正面提示词" },
+    },
+    "6": {
+      inputs: {
+        text: negativePrompt,
+        clip: ["3", 1],
+      },
+      class_type: "CLIPTextEncode",
+      _meta: { title: "负面提示词" },
+    },
+    "7": {
+      inputs: { pixels: ["2b", 0], vae: ["3", 2] },
+      class_type: "VAEEncode",
+      _meta: { title: "编码前景" },
+    },
+    "8": {
+      inputs: {
+        positive: ["5", 0],
+        negative: ["6", 0],
+        vae: ["3", 2],
+        foreground: ["7", 0],
+        multiplier: 0.18215,
+      },
+      class_type: "ICLightConditioning",
+      _meta: { title: "IC-Light 条件" },
+    },
+    "9": {
+      inputs: {
+        seed: Math.floor(Math.random() * 9007199254740991),
+        steps: 25,
+        cfg: 3.5,
+        sampler_name: "euler",
+        scheduler: "simple",
+        denoise: 1.0,
+        model: ["4", 0],
+        positive: ["8", 0],
+        negative: ["8", 1],
+        latent_image: ["8", 2],
+      },
+      class_type: "KSampler",
+      _meta: { title: "采样" },
+    },
+    "10": {
+      inputs: { samples: ["9", 0], vae: ["3", 2] },
+      class_type: "VAEDecode",
+      _meta: { title: "解码" },
+    },
+    "11": {
+      inputs: { images: ["10", 0], filename_prefix: "carphoto" },
+      class_type: "SaveImage",
+      _meta: { title: "保存结果" },
+    },
+  };
+}
+
+async function comfySubmit(workflow) {
+  const resp = await fetch(`${COMFY_URL}/prompt`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: workflow }),
+  });
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new Error(`ComfyUI 提交失败: HTTP ${resp.status} — ${text.substring(0, 200)}`);
+  }
+  const data = await resp.json();
+  if (!data.prompt_id) {
+    throw new Error(`ComfyUI 未返回 prompt_id: ${JSON.stringify(data)}`);
+  }
+  return data.prompt_id;
+}
+
+async function comfyGetHistory(promptId) {
+  const resp = await fetch(`${COMFY_URL}/history/${promptId}`);
+  if (!resp.ok) return null;
+  return resp.json();
+}
+
+async function comfyFetchOutput(filename) {
+  const resp = await fetch(
+    `${COMFY_URL}/view?filename=${encodeURIComponent(filename)}&type=output`
+  );
+  if (!resp.ok) throw new Error(`下载结果失败: HTTP ${resp.status}`);
+  return Buffer.from(await resp.arrayBuffer());
+}
+
+// ============================================================
 // 异步任务处理核心
 // ============================================================
 async function processTask(taskId, inputPath, sceneId, customPrompt) {
@@ -147,14 +297,16 @@ async function processTask(taskId, inputPath, sceneId, customPrompt) {
   const prompt = customPrompt || scene?.prompt || "professional automotive photography, photorealistic";
   const sceneName = scene?.name || "自定义";
 
+  let comfyInputFile = null;
+
   try {
-    // ---- 步骤 1：压缩 + 上传 ----
+    // ---- 步骤 1：压缩图片 ----
     task.status = "uploading";
     task.progress = "正在压缩图片...";
 
     const t0 = Date.now();
     const origSize = fs.statSync(inputPath).size;
-    console.log(`[${taskId}] [1/3] 压缩上传 (原始 ${(origSize / 1024 / 1024).toFixed(2)} MB)`);
+    console.log(`[${taskId}] [1/4] 压缩图片 (原始 ${(origSize / 1024 / 1024).toFixed(2)} MB)`);
 
     const compressedBuffer = await sharp(inputPath)
       .rotate()
@@ -162,130 +314,105 @@ async function processTask(taskId, inputPath, sceneId, customPrompt) {
       .jpeg({ quality: 90 })
       .toBuffer();
 
-    // 原图已读入内存，可以清理上传临时文件
     fs.unlink(inputPath, () => {});
 
     const compressedMeta = await sharp(compressedBuffer).metadata();
     console.log(`[${taskId}] 压缩后 ${(compressedBuffer.length / 1024).toFixed(1)} KB, ${compressedMeta.width}x${compressedMeta.height}`);
 
-    task.progress = "正在上传到 AI 服务...";
-    const blob = new Blob([compressedBuffer]);
-    const imageUrl = await fal.storage.upload(blob);
-    console.log(`[${taskId}] ✓ 上传完成 (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+    // ---- 步骤 2：上传到 ComfyUI 并提交工作流 ----
+    task.status = "uploading";
+    task.progress = "正在提交到本地 GPU...";
 
-    // ---- 步骤 2：提交 + 轮询 ----
-    task.status = "processing";
-    task.progress = "正在提交 AI 任务...";
+    comfyInputFile = `car_${taskId.substring(0, 8)}.jpg`;
+    await comfyUploadImage(compressedBuffer, comfyInputFile);
+
+    const workflow = buildWorkflow(comfyInputFile, prompt, NEGATIVE_PROMPT);
+    const promptId = await comfySubmit(workflow);
+    task.promptId = promptId;
 
     const t1 = Date.now();
-    console.log(`[${taskId}] [2/3] IC-Light v2 [${sceneName}]: ${prompt.substring(0, 80)}...`);
+    console.log(`[${taskId}] [2/4] 已提交 ComfyUI, prompt_id: ${promptId} [${sceneName}]: ${prompt.substring(0, 80)}...`);
 
-    const submitted = await fal.queue.submit("fal-ai/iclight-v2", {
-      input: {
-        image_url: imageUrl,
-        prompt,
-        negative_prompt:
-          "different car, modified car, changed paint color, distorted wheels, fake logo, low quality, blurry, deformed",
-        num_inference_steps: 28,
-        guidance_scale: 5,
-        num_images: 1,
-        output_format: "jpeg",
-      },
-    });
+    // ---- 步骤 3：轮询等待 ----
+    task.status = "processing";
+    task.progress = "AI 生成中，已等待 0 秒...";
 
-    const requestId = submitted.request_id;
-    task.requestId = requestId;
-    console.log(`[${taskId}] 📌 request_id: ${requestId}`);
-
-    // 持久化 pending，方便崩了抢救
-    const pendingFile = path.join(__dirname, "output", `_pending_${requestId}.json`);
-    fs.writeFileSync(
-      pendingFile,
-      JSON.stringify(
-        { requestId, sceneId, prompt, inputImageUrl: imageUrl, submittedAt: new Date().toISOString() },
-        null,
-        2
-      )
-    );
-
-    // 轮询状态
-    const POLL_INTERVAL = 5000;
-    const MAX_WAIT = 300_000; // 5 分钟
-    let lastStatus = "";
-    let printedLogs = 0;
-    const waitStart = Date.now();
+    const POLL_INTERVAL = 2000;
+    const MAX_WAIT = 300_000;
+    let lastProgress = "";
 
     while (true) {
-      if (Date.now() - waitStart > MAX_WAIT) {
-        throw new Error(`AI 处理超时 (${MAX_WAIT / 1000}s)，request_id: ${requestId}`);
-      }
-
-      let status;
-      try {
-        status = await fal.queue.status("fal-ai/iclight-v2", { requestId, logs: true });
-      } catch (e) {
-        console.log(`[${taskId}] ⚠️ 状态查询失败，5s 后重试: ${e.message}`);
-        await new Promise((r) => setTimeout(r, POLL_INTERVAL));
-        continue;
-      }
-
       const elapsed = Math.floor((Date.now() - t1) / 1000);
-      if (status.status !== lastStatus) {
-        console.log(`[${taskId}] [${elapsed}s] 状态: ${status.status}`);
-        lastStatus = status.status;
-      }
-      task.progress = `AI 生成中 [${status.status}]，已等待 ${elapsed} 秒...`;
 
-      if (Array.isArray(status.logs) && status.logs.length > printedLogs) {
-        for (let i = printedLogs; i < status.logs.length; i++) {
-          console.log(`[${taskId}] [fal] ${status.logs[i].message}`);
+      if (Date.now() - t1 > MAX_WAIT) {
+        throw new Error(`AI 处理超时 (${MAX_WAIT / 1000}s)，prompt_id: ${promptId}`);
+      }
+
+      const history = await comfyGetHistory(promptId);
+
+      if (history && history[promptId]) {
+        const h = history[promptId];
+
+        if (h.status && h.status.status_str) {
+          const s = h.status.status_str;
+          if (s !== lastProgress) {
+            console.log(`[${taskId}] [${elapsed}s] 状态: ${s}`);
+            lastProgress = s;
+          }
         }
-        printedLogs = status.logs.length;
+
+        if (h.outputs) {
+          const outputImages = [];
+          for (const [_nodeId, output] of Object.entries(h.outputs)) {
+            if (output.images) {
+              for (const img of output.images) {
+                outputImages.push(img);
+              }
+            }
+          }
+          if (outputImages.length > 0) {
+            const outImg = outputImages[0];
+            console.log(`[${taskId}] [3/4] ✓ AI 生成完成 (${elapsed}s): ${outImg.filename}`);
+
+            task.progress = "正在下载结果...";
+            const resultBuffer = await comfyFetchOutput(outImg.filename);
+
+            // ---- 步骤 4：加水印 ----
+            task.progress = "正在添加水印...";
+            const watermarked = await addWatermark(resultBuffer);
+
+            const outputName = `${sceneId}_${Date.now()}.jpg`;
+            const outputPath = path.join(__dirname, "output", outputName);
+            fs.writeFileSync(outputPath, watermarked);
+
+            // 清理 ComfyUI 临时文件
+            try { fs.unlinkSync(path.join(COMFY_INPUT, comfyInputFile)); } catch {}
+            try { fs.unlinkSync(path.join(COMFY_OUTPUT, outImg.filename)); } catch {}
+
+            const totalTime = (elapsed).toFixed(0);
+            console.log(`[${taskId}] [4/4] ✅ 完成! 总耗时 ${totalTime}s → ${outputName}\n`);
+
+            task.status = "completed";
+            task.progress = `生成完成，耗时 ${totalTime} 秒`;
+            task.url = `/output/${outputName}`;
+            return;
+          }
+        }
+
+        if (h.status && h.status.completed === false) {
+          const errMsg = h.status.messages?.[0]?.[1] || JSON.stringify(h.status);
+          throw new Error(`ComfyUI 处理失败: ${errMsg}`);
+        }
       }
 
-      if (status.status === "COMPLETED") break;
-      if (status.status === "FAILED") {
-        throw new Error(`AI 任务失败: ${JSON.stringify(status)}`);
-      }
-
+      task.progress = `AI 生成中，已等待 ${elapsed} 秒...`;
       await new Promise((r) => setTimeout(r, POLL_INTERVAL));
     }
-
-    console.log(`[${taskId}] ✓ AI 生成完成 (${((Date.now() - t1) / 1000).toFixed(1)}s)`);
-
-    // ---- 步骤 3：下载结果 + 水印 ----
-    task.progress = "正在下载结果...";
-
-    const relit = await fal.queue.result("fal-ai/iclight-v2", { requestId });
-    const outputUrl = relit.data?.images?.[0]?.url;
-    if (!outputUrl) {
-      console.error(`[${taskId}] fal 返回异常:`, JSON.stringify(relit).substring(0, 500));
-      throw new Error("AI 未返回图片链接");
-    }
-
-    console.log(`[${taskId}] [3/3] 下载并加水印: ${outputUrl.substring(0, 80)}...`);
-
-    const resp = await fetch(outputUrl);
-    if (!resp.ok) throw new Error(`下载结果失败: HTTP ${resp.status}`);
-    const rawBuffer = Buffer.from(await resp.arrayBuffer());
-
-    task.progress = "正在添加水印...";
-    const watermarked = await addWatermark(rawBuffer);
-
-    const outputName = `${sceneId}_${Date.now()}.jpg`;
-    const outputPath = path.join(__dirname, "output", outputName);
-    fs.writeFileSync(outputPath, watermarked);
-
-    // 清理 pending
-    fs.unlink(pendingFile, () => {});
-
-    const totalTime = ((Date.now() - t0) / 1000).toFixed(1);
-    console.log(`[${taskId}] ✅ 完成! 总耗时 ${totalTime}s → ${outputName}\n`);
-
-    task.status = "completed";
-    task.progress = `生成完成，耗时 ${totalTime} 秒`;
-    task.url = `/output/${outputName}`;
   } catch (err) {
+    // 清理 ComfyUI 临时文件
+    if (comfyInputFile) {
+      try { fs.unlinkSync(path.join(COMFY_INPUT, comfyInputFile)); } catch {}
+    }
     console.error(`[${taskId}] ❌ 失败:`, err.message);
     task.status = "failed";
     task.progress = "处理失败";
@@ -303,7 +430,7 @@ app.get("/api/scenes", (_req, res) => {
   res.json(list);
 });
 
-// 提交生成任务（异步，立即返回）
+// 提交生成任务
 app.post("/api/generate", upload.single("photo"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "未收到图片" });
 
@@ -311,7 +438,6 @@ app.post("/api/generate", upload.single("photo"), async (req, res) => {
   const inputPath = req.file.path;
   const taskId = createTask();
 
-  // 不 await，后台异步跑
   processTask(taskId, inputPath, sceneId, customPrompt);
 
   console.log(`[${taskId}] 📤 新任务提交，场景: ${sceneId || "自定义"}`);
@@ -328,50 +454,25 @@ app.get("/api/status/:taskId", (req, res) => {
     progress: task.progress,
     url: task.url,
     error: task.error,
-    requestId: task.requestId,
+    promptId: task.promptId,
   });
 });
 
 // 健康检查
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
-// 抢救接口
-app.get("/api/recover/:requestId", async (req, res) => {
-  const { requestId } = req.params;
-  try {
-    console.log(`\n[抢救] request_id=${requestId}`);
-
-    const status = await fal.queue.status("fal-ai/iclight-v2", { requestId });
-    console.log(`[抢救] 状态: ${status.status}`);
-
-    if (status.status !== "COMPLETED") {
-      return res.json({ ok: false, status: status.status, message: `任务状态为 ${status.status}，无法抢救` });
-    }
-
-    const result = await fal.queue.result("fal-ai/iclight-v2", { requestId });
-    const outputUrl = result.data?.images?.[0]?.url;
-    if (!outputUrl) {
-      return res.json({ ok: false, message: "结果中没有图片", raw: result });
-    }
-
-    console.log(`[抢救] 下载: ${outputUrl}`);
-    const resp = await fetch(outputUrl);
-    const rawBuffer = Buffer.from(await resp.arrayBuffer());
-    const watermarked = await addWatermark(rawBuffer);
-
-    const outputName = `recovered_${requestId.substring(0, 8)}_${Date.now()}.jpg`;
-    const outputPath = path.join(__dirname, "output", outputName);
-    fs.writeFileSync(outputPath, watermarked);
-    console.log(`[抢救] ✓ 已保存: ${outputName}\n`);
-
-    res.json({ ok: true, url: `/output/${outputName}`, originalUrl: outputUrl });
-  } catch (err) {
-    console.error("[抢救失败]", err);
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.listen(PORT, () => {
+// ============================================================
+// 启动
+// ============================================================
+app.listen(PORT, async () => {
   console.log(`\n🚗 二手车换场景服务已启动`);
-  console.log(`浏览器打开： http://localhost:${PORT}\n`);
+  console.log(`浏览器打开： http://localhost:${PORT}`);
+
+  const comfyOk = await comfyHealthCheck();
+  if (comfyOk) {
+    console.log(`✅ 已连接到 ComfyUI: ${COMFY_URL}`);
+  } else {
+    console.warn(`⚠️  无法连接 ComfyUI (${COMFY_URL})，请确认 ComfyUI 已启动`);
+  }
+  console.log();
 });

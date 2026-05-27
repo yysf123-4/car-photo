@@ -103,18 +103,15 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   .progress-text { font-size: 14px; color: #555; }
   .progress-time { font-size: 12px; color: #999; margin-left: auto; }
+  .progress-eta { font-size: 12px; color: #3b82f6; margin-left: 4px; }
   .progress-bar-wrap {
-    height: 4px; background: #e5e7eb; border-radius: 2px; margin-top: 12px; overflow: hidden;
+    height: 4px; background: #e5e7eb; border-radius: 2px; margin-top: 10px; overflow: hidden;
   }
   .progress-bar-fill {
     height: 100%; background: linear-gradient(90deg, #3b82f6, #60a5fa);
     border-radius: 2px;
-    animation: barPulse 2s ease-in-out infinite;
-    width: 60%;
-  }
-  @keyframes barPulse {
-    0%, 100% { opacity: 0.6; }
-    50% { opacity: 1; }
+    transition: width 0.8s ease-out;
+    width: 0%;
   }
 
   /* 结果区域 */
@@ -146,6 +143,18 @@
     display: none;
   }
   .error-box.show { display: block; }
+  .error-box .retry-btn {
+    display: inline-block;
+    margin-top: 10px;
+    background: #fff;
+    color: #dc2626;
+    border: 1px solid #dc2626;
+    padding: 8px 20px;
+    font-size: 13px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .error-box .retry-btn:hover { background: #fee2e2; }
 
   #fileInput { display: none; }
 </style>
@@ -154,14 +163,14 @@
 
 <div class="container">
   <h1>二手车换场景工作室</h1>
-  <div class="subtitle">随手拍 → 一键换场景，朋友圈直接发</div>
+  <div class="subtitle">随手拍 → 一键换场景，本地 GPU 加速</div>
 
   <div class="notice">
     <b>合规使用提示（务必阅读）：</b>
     <ul>
-      <li>本工具<b>仅更换背景与打光</b>，车辆本体（车漆、轮毂、划痕、内饰等所有细节）保持原样，确保实车信息不失真。</li>
-      <li>生成图会自动加上 <b>"实车实拍，背景为展示效果"</b> 水印，避免客户误解。</li>
-      <li>AI 偶尔可能让车漆颜色出现轻微偏差，发布前请<b>人工核对一遍</b>，颜色不对的重新生成。</li>
+      <li>本工具<b>仅更换背景与打光</b>，车辆本体保持原样，确保实车信息不失真。</li>
+      <li>生成图会自动加上 <b>"实车实拍，背景为展示效果"</b> 水印。</li>
+      <li>AI 偶尔可能让车漆颜色出现轻微偏差，发布前请<b>人工核对一遍</b>。</li>
       <li>车窗反射、车牌等细节如果客户敏感，建议补充一张原图同时发出。</li>
     </ul>
   </div>
@@ -170,7 +179,7 @@
     <h2>① 上传车辆原图</h2>
     <div class="upload-area" id="uploadArea">
       <div id="uploadPlaceholder">
-        <div style="font-size: 40px;">📷</div>
+        <div style="font-size:40px;margin-bottom:8px;">📷</div>
         <p>点击或拖拽图片到此处（JPG / PNG，最大 15MB）</p>
       </div>
       <img id="previewImg" style="display:none">
@@ -184,7 +193,7 @@
   </div>
 
   <div class="actions">
-    <button class="btn" id="generateBtn" disabled>开始生成</button>
+    <button class="btn" id="generateBtn" disabled>开始生成（约 20-30 秒）</button>
   </div>
 
   <!-- 进度卡片 -->
@@ -194,8 +203,9 @@
       <div class="spinner"></div>
       <span class="progress-text" id="progressText">准备中...</span>
       <span class="progress-time" id="progressTime"></span>
+      <span class="progress-eta" id="progressEta"></span>
     </div>
-    <div class="progress-bar-wrap"><div class="progress-bar-fill"></div></div>
+    <div class="progress-bar-wrap"><div class="progress-bar-fill" id="progressBar"></div></div>
   </div>
 
   <!-- 结果卡片 -->
@@ -208,10 +218,13 @@
 </div>
 
 <script>
+const ESTIMATED_SECONDS = 25; // 本地 GPU 预计耗时
+
 let selectedFile = null;
 let selectedScene = null;
 let pollTimer = null;
 let taskStartTime = null;
+let lastGenerateParams = null; // 记住上次参数用于重试
 
 const uploadArea = document.getElementById("uploadArea");
 const fileInput = document.getElementById("fileInput");
@@ -222,6 +235,8 @@ const generateBtn = document.getElementById("generateBtn");
 const progressCard = document.getElementById("progressCard");
 const progressText = document.getElementById("progressText");
 const progressTime = document.getElementById("progressTime");
+const progressEta = document.getElementById("progressEta");
+const progressBar = document.getElementById("progressBar");
 const resultCard = document.getElementById("resultCard");
 const resultContent = document.getElementById("resultContent");
 const errorBox = document.getElementById("errorBox");
@@ -254,7 +269,7 @@ uploadArea.addEventListener("drop", e => {
 
 function handleFile(file) {
   if (!file) return;
-  if (!file.type.startsWith("image/")) { showError("请上传图片文件"); return; }
+  if (!file.type.startsWith("image/")) { showError("请上传图片文件", false); return; }
   selectedFile = file;
   const reader = new FileReader();
   reader.onload = e => {
@@ -271,8 +286,12 @@ function updateBtn() {
   generateBtn.disabled = !(selectedFile && selectedScene);
 }
 
-function showError(msg) {
-  errorBox.textContent = "错误：" + msg;
+function showError(msg, retryable) {
+  let html = "错误：" + msg;
+  if (retryable && lastGenerateParams) {
+    html += '<br><button class="retry-btn" onclick="retryGenerate()">重新生成</button>';
+  }
+  errorBox.innerHTML = html;
   errorBox.classList.add("show");
 }
 
@@ -282,6 +301,12 @@ function clearError() {
 
 function stopPolling() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+// 更新进度条（根据已用时间 vs 预估时间）
+function updateProgressBar(elapsed) {
+  const pct = Math.min(95, Math.round((elapsed / ESTIMATED_SECONDS) * 100));
+  progressBar.style.width = pct + "%";
 }
 
 // 轮询任务状态
@@ -295,11 +320,11 @@ function startPolling(taskId) {
       if (!resp.ok) {
         if (resp.status === 404) {
           stopPolling();
-          showError("任务已过期或服务器已重启，请重新上传");
+          showError("任务已过期或服务器已重启，请重新上传", true);
           resetUI();
           return;
         }
-        return; // 其他错误静默重试
+        return;
       }
 
       const task = await resp.json();
@@ -309,15 +334,28 @@ function startPolling(taskId) {
       const mm = Math.floor(elapsed / 60);
       const ss = elapsed % 60;
       progressTime.textContent = `${mm}:${String(ss).padStart(2, "0")}`;
+      updateProgressBar(elapsed);
+
+      // 显示预估剩余时间
+      if (task.status === "processing" || task.status === "uploading") {
+        const remaining = Math.max(0, ESTIMATED_SECONDS - elapsed);
+        progressEta.textContent = remaining > 0 ? `预计还需 ${remaining} 秒` : "即将完成...";
+      } else {
+        progressEta.textContent = "";
+      }
 
       if (task.status === "completed") {
         stopPolling();
+        progressBar.style.width = "100%";
+        progressEta.textContent = "";
         showResult(task.url);
         resetUI();
       } else if (task.status === "failed") {
         stopPolling();
-        const rid = task.requestId ? ` (request_id: ${task.requestId.substring(0, 8)}...)` : "";
-        showError((task.error || "未知错误") + rid);
+        progressBar.style.width = "100%";
+        progressBar.style.background = "#dc2626";
+        const pid = task.promptId ? ` (prompt_id: ${task.promptId.substring(0, 8)}...)` : "";
+        showError((task.error || "未知错误") + pid, true);
         resetUI();
       }
     } catch (e) {
@@ -340,7 +378,38 @@ function showResult(url) {
 function resetUI() {
   progressCard.classList.remove("show");
   generateBtn.disabled = false;
-  generateBtn.textContent = "开始生成";
+  generateBtn.textContent = "开始生成（约 20-30 秒）";
+}
+
+// 重试
+function retryGenerate() {
+  if (!lastGenerateParams) return;
+  clearError();
+  resultCard.classList.remove("show");
+  progressCard.classList.add("show");
+  progressText.textContent = "正在重试...";
+  progressTime.textContent = "0:00";
+  progressEta.textContent = "";
+  progressBar.style.width = "0%";
+  progressBar.style.background = "linear-gradient(90deg, #3b82f6, #60a5fa)";
+  generateBtn.disabled = true;
+  generateBtn.textContent = "生成中...";
+
+  doGenerate(lastGenerateParams.formData);
+}
+
+async function doGenerate(formData) {
+  try {
+    const resp = await fetch("/api/generate", { method: "POST", body: formData });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || "提交失败");
+    startPolling(data.taskId);
+  } catch (err) {
+    progressCard.classList.remove("show");
+    generateBtn.disabled = false;
+    generateBtn.textContent = "开始生成（约 20-30 秒）";
+    showError(err.message || "提交失败，请重试", false);
+  }
 }
 
 // 开始生成
@@ -350,26 +419,18 @@ generateBtn.addEventListener("click", async () => {
   progressCard.classList.add("show");
   progressText.textContent = "正在上传图片...";
   progressTime.textContent = "0:00";
+  progressEta.textContent = "";
+  progressBar.style.width = "0%";
+  progressBar.style.background = "linear-gradient(90deg, #3b82f6, #60a5fa)";
   generateBtn.disabled = true;
   generateBtn.textContent = "生成中...";
 
   const formData = new FormData();
   formData.append("photo", selectedFile);
   formData.append("sceneId", selectedScene);
+  lastGenerateParams = { formData };
 
-  try {
-    const resp = await fetch("/api/generate", { method: "POST", body: formData });
-    const data = await resp.json();
-    if (!resp.ok || !data.ok) throw new Error(data.error || "提交失败");
-
-    // 启动轮询
-    startPolling(data.taskId);
-  } catch (err) {
-    progressCard.classList.remove("show");
-    generateBtn.disabled = false;
-    generateBtn.textContent = "开始生成";
-    showError(err.message || "提交失败，请重试");
-  }
+  doGenerate(formData);
 });
 </script>
 
